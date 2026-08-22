@@ -442,6 +442,9 @@ Vue.component('process-record-panel', {
                 { key: '设计重大风险排查表', name: '设计重大风险排查表', label: '设计重大风险排查表' },
                 { key: '结构FMC审核记录表', name: '结构FMC审核记录表', label: '结构FMC审核记录表' },
                 { key: '材质确认表', name: '材质确认表', label: '材质确认表' },
+                { key: '25条图纸点检表', name: '25条图纸点检表', label: '25条图纸点检表' },
+                { key: '落料', name: '落料', label: '落料' },
+                { key: '说明', name: '说明', label: '说明' },
                 // 其余可选项
                 { key: '减重问题清单', name: '减重问题清单', label: '减重问题清单' },
                 { key: '动态干涉检查', name: '动态干涉检查', label: '动态干涉检查' },
@@ -621,6 +624,8 @@ Vue.component('process-record-panel', {
                 '机床参数检查表',
                 '安全部件检查表',
                 '25条图纸点检表',
+                '落料',
+                '说明',
                 '动态干涉检查',
                 '静态干涉检查',
                 '筋厚检查报告',
