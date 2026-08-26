@@ -6,6 +6,10 @@ Vue.component('record-workspace-panel', {
         recordId: {
             type: [String, Number],
             required: true
+        },
+        currentUser: {
+            type: Object,
+            default: null
         }
     },
     components: {
@@ -532,11 +536,15 @@ Vue.component('record-workspace-panel', {
                 }
                 this.associatedFiles = files.sort((a, b) => a.documentType.localeCompare(b.documentType));
 
+                // ====== 【手术刀修复：必须 await 等待元数据完全解析完毕】 ======
                 if (this.metaFile) {
-                    this.activeTab = 'recordMeta';
-                    this.fetchAndDisplayMetaData(); // 关键：手动触发一次元数据加载
-                } else if (this.excelFiles.length > 0) {
+                    await this.fetchAndDisplayMetaData(); 
+                }
+
+                if (this.excelFiles.length > 0) {
                     this.activeTab = this.excelFiles[0].documentType;
+                } else if (this.metaFile) {
+                    this.activeTab = 'recordMeta';
                 }
 
                 // 启动工作会话
@@ -713,11 +721,14 @@ Vue.component('record-workspace-panel', {
 
                 console.log(`[Workspace] 正在以“流模式”加载文件 | ID: ${fileInfo.id} | 是否为策划书: ${isPlanningRef}`);
 
+                // ====== 【手术刀修改：携带表单数据与表格类型发送给 Iframe】 ======
                 this.sendMessageToIframe(targetIframe, {
                     type: 'LOAD_SHEET',
                     payload: {
                         fileUrl: fileUrl,
                         fileName: fileInfo.fileName,
+                        documentType: fileInfo.documentType, // 携带表格类型（如"落料"、"25条图纸点检表"）
+                        metaData: this.metaDataContent || this.recordInfo, // 携带表单详情对象
                         options: options
                     }
                 });

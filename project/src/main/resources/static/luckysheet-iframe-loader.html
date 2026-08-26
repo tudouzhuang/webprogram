@@ -129,7 +129,329 @@
     let originalRowlen = {};
 
     // --- [3. 辅助函数定义] ---
+    // 1. 将 Excel 单元格坐标 (如 "C18", "O3", "AA1") 自动转换为 0 索引的 { r, c }
+    function parseCellRef(ref) {
+      if (!ref || typeof ref !== 'string') return null;
+      const match = ref.trim().toUpperCase().match(/^([A-Z]+)([0-9]+)$/);
+      if (!match) return null;
+      const colStr = match[1];
+      const rowNum = parseInt(match[2], 10);
+      let c = 0;
+      for (let i = 0; i < colStr.length; i++) {
+        c = c * 26 + (colStr.charCodeAt(i) - 64);
+      }
+      return { r: rowNum - 1, c: c - 1 };
+    }
 
+    // 2. 日期格式化工具 (YYYY-MM-DD)
+    function formatMetaDate(dateVal) {
+      if (!dateVal) return '';
+      try {
+        const d = new Date(dateVal);
+        if (isNaN(d.getTime())) return String(dateVal);
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+      } catch (e) {
+        return String(dateVal);
+      }
+    }
+
+    // 3. 尺寸与重量拼装工具 (例: 2950*2530*1150/21.69T)
+    function formatSizeWeight(sizeObj, weightVal) {
+      let sizeStr = '';
+      if (sizeObj && typeof sizeObj === 'object') {
+        const { length, width, height } = sizeObj;
+        if (length || width || height) {
+          sizeStr = `${length || ''}*${width || ''}*${height || ''}`;
+        }
+      }
+      const weightStr = weightVal ? `${weightVal}T` : '';
+      if (sizeStr && weightStr) return `${sizeStr}/${weightStr}`;
+      return sizeStr || weightStr || '';
+    }
+
+    // 4. 14 组表格字段精准映射字典表
+    const FORM_CELL_MAPPINGS = {
+      // 1. 设计重大风险/分析排查表
+      "设计重大分析排查表": [
+        { cell: "C18", get: m => m.designerName },
+        { cell: "G18", get: m => m.auditorName },
+        { cell: "I18", get: m => m.auditorName }
+      ],
+      "设计重大风险排查表": [
+        { cell: "C18", get: m => m.designerName },
+        { cell: "G18", get: m => m.auditorName },
+        { cell: "I18", get: m => m.auditorName }
+      ],
+
+      // 2. 目录
+      "目录": [
+        { cell: "H4",  get: m => m.projectNumber || m.projectId },
+        { cell: "H5",  get: m => m.partName },
+        { cell: "H6",  get: m => m.moldDrawingNumber || m.partName },
+        { cell: "H7",  get: m => m.processName },
+        { cell: "H8",  get: m => m.moldDrawingNumber },
+        { cell: "H9",  get: m => m.equipment },
+        { cell: "H10", get: m => m.designerName },
+        { cell: "H11", get: m => m.checkerName },
+        { cell: "H12", get: m => m.auditorName },
+        { cell: "H13", get: m => formatSizeWeight(m.quoteSize, m.quoteWeight) },
+        { cell: "H14", get: m => formatSizeWeight(m.actualSize, m.actualWeight) },
+        { cell: "L5",  get: m => m.material },
+        { cell: "L6",  get: m => m.thickness },
+        { cell: "L7",  get: m => m.tensileStrength },
+        { cell: "L9",  get: m => m.customerName }
+      ],
+
+      // 3. 通用冲压工艺表组 (落料, 拉延, 后工序, 包边, 25条图纸点检表)
+      "_COMMON_PROCESS_GROUP": [
+        { cell: "B4", get: m => m.partName },
+        { cell: "B5", get: m => m.moldDrawingNumber },
+        { cell: "D4", get: m => m.processName },
+        { cell: "D5", get: m => m.equipment },
+        { cell: "G1", get: m => m.projectNumber || m.projectId || '' },
+        { cell: "G2", get: m => m.designerName },
+        { cell: "L2", get: m => formatMetaDate(m.designerDate) },
+        { cell: "G3", get: m => m.checkerName },
+        { cell: "L3", get: m => formatMetaDate(m.checkerDate) },
+        { cell: "G4", get: m => m.auditorName },
+        { cell: "L4", get: m => formatMetaDate(m.auditorDate) }
+      ],
+
+      // 4. 拉延调试工艺卡
+      "拉延调试工艺卡": [
+        { cell: "A2", get: m => m.projectNumber || m.partName },
+        { cell: "B2", get: m => m.moldDrawingNumber || m.partName },
+        { cell: "C3", get: m => m.customerName },
+        { cell: "C4", get: m => m.partName },
+        { cell: "C5", get: m => m.moldDrawingNumber },
+        { cell: "E5", get: m => formatSizeWeight(m.actualSize, m.actualWeight) },
+        { cell: "I4", get: m => m.equipment },
+        { cell: "I5", get: m => m.subEquipment || m.equipment },
+        { cell: "J5", get: m => m.designerName },
+        { cell: "L5", get: m => m.auditorName },
+        { cell: "N5", get: m => m.auditorName }
+      ],
+
+      // 5. 静态干涉检查
+      "静态干涉检查": [
+        { cell: "O3", get: m => m.moldDrawingNumber },
+        { cell: "O4", get: m => m.designerName },
+        { cell: "O5", get: m => formatMetaDate(m.designerDate) },
+        { cell: "O6", get: m => m.checkerName },
+        { cell: "O7", get: m => formatMetaDate(m.checkerDate) },
+        { cell: "A7", get: m => m.projectNumber || m.projectId },
+        { cell: "C7", get: m => m.moldDrawingNumber || m.partName },
+        { cell: "E7", get: m => m.partName },
+        { cell: "H7", get: m => m.processName }
+      ],
+
+      // 6. 动态干涉检查
+      "动态干涉检查": [
+        { cell: "O3", get: m => m.moldDrawingNumber },
+        { cell: "O4", get: m => m.designerName },
+        { cell: "O5", get: m => formatMetaDate(m.designerDate) },
+        { cell: "O6", get: m => m.checkerName },
+        { cell: "O7", get: m => formatMetaDate(m.checkerDate) },
+        { cell: "A7", get: m => m.projectNumber || m.projectId },
+        { cell: "C7", get: m => m.moldDrawingNumber || m.partName },
+        { cell: "E7", get: m => m.partName },
+        { cell: "H7", get: m => m.processName }
+      ],
+
+      // 7. 筋厚检查报告
+      "筋厚检查报告": [
+        { cell: "O1", get: m => 'V1.0' },
+        { cell: "O2", get: m => m.designerName },
+        { cell: "O3", get: m => formatMetaDate(m.designerDate) },
+        { cell: "O4", get: m => m.checkerName },
+        { cell: "O5", get: m => formatMetaDate(m.checkerDate) },
+        { cell: "A5", get: m => m.projectNumber || m.projectId },
+        { cell: "C5", get: m => m.moldDrawingNumber || m.partName },
+        { cell: "E5", get: m => m.partName },
+        { cell: "H5", get: m => m.processName }
+      ],
+
+      // 8. 结构审核记录表组 (结构FMC审核记录表, 结构正式图审核记录表)
+      "_STRUCTURE_AUDIT_GROUP": [
+        { cell: "B2", get: m => m.moldDrawingNumber },
+        { cell: "D2", get: m => m.equipment },
+        { cell: "B3", get: m => m.partName },
+        { cell: "D3", get: m => m.designerName },
+        { cell: "E3", get: m => formatMetaDate(m.designerDate) },
+        { cell: "B4", get: m => m.processName },
+        { cell: "D4", get: m => m.auditorName },
+        { cell: "B5", get: m => formatSizeWeight(m.quoteSize, m.quoteWeight) },
+        { cell: "D5", get: m => formatSizeWeight(m.actualSize, m.actualWeight) }
+      ],
+
+      // 9. 材质确认表
+      "材质确认表": [
+        { cell: "O2", get: m => '合格' },
+        { cell: "D3", get: m => m.partName },
+        { cell: "I3", get: m => m.moldDrawingNumber },
+        { cell: "N3", get: m => m.processName },
+        { cell: "D4", get: m => m.material },
+        { cell: "I4", get: m => m.thickness },
+        { cell: "N4", get: m => m.tensileStrength },
+        { cell: "D5", get: m => m.designerName },
+        { cell: "L5", get: m => m.auditorName }
+      ],
+
+      // 10. 安全部件检查表
+      "安全部件检查表": [
+        { cell: "I1", get: m => m.designerName },
+        { cell: "I2", get: m => m.auditorName }
+      ],
+
+      // 11. 减重问题清单
+      "减重问题清单": [
+        { cell: "B2", get: m => m.moldDrawingNumber },
+        { cell: "D2", get: m => m.designerName },
+        { cell: "E3", get: m => formatMetaDate(m.designerDate) },
+        { cell: "B3", get: m => m.partName },
+        { cell: "B4", get: m => m.processName },
+        { cell: "D4", get: m => m.auditorName },
+        { cell: "H5", get: m => m.quoteWeight ? `${m.quoteWeight}T` : '' }
+      ],
+
+      // 12. 机床参数检查表
+      "机床参数检查表": [
+        { cell: "C4", get: m => m.partName },
+        { cell: "C5", get: m => m.moldDrawingNumber },
+        { cell: "H1", get: m => m.projectNumber || m.projectId || '' },
+        { cell: "J2", get: m => m.designerName },
+        { cell: "L2", get: m => formatMetaDate(m.designerDate) },
+        { cell: "J3", get: m => m.checkerName },
+        { cell: "L3", get: m => formatMetaDate(m.checkerDate) },
+        { cell: "J4", get: m => m.auditorName },
+        { cell: "L4", get: m => formatMetaDate(m.auditorDate) },
+        { cell: "N2", get: m => '合格' }
+      ],
+
+      // 13. 后序压力控制专项检查表
+      "后序压力控制专项检查表": [
+        { cell: "C4", get: m => m.partName },
+        { cell: "F4", get: m => m.processName },
+        { cell: "C5", get: m => m.moldDrawingNumber },
+        { cell: "F5", get: m => m.equipment },
+        { cell: "H1", get: m => m.projectNumber || m.projectId || '' },
+        { cell: "I2", get: m => m.designerName },
+        { cell: "K2", get: m => formatMetaDate(m.designerDate) },
+        { cell: "I3", get: m => m.checkerName },
+        { cell: "K3", get: m => formatMetaDate(m.checkerDate) },
+        { cell: "I4", get: m => m.auditorName },
+        { cell: "K4", get: m => formatMetaDate(m.auditorDate) }
+      ],
+
+      // 14. 废料滑落检查表
+      "废料滑落检查表": [
+        { cell: "N1", get: m => m.designerName },
+        { cell: "N2", get: m => m.auditorName }
+      ]
+    };
+
+      // 5. 别名绑定与匹配解析器（严格优先级）
+      function getRulesForDocType(docType) {
+      if (!docType) return null;
+      const t = docType.trim();
+      
+      // ① 优先全名精确匹配
+      if (FORM_CELL_MAPPINGS[t]) {
+        return FORM_CELL_MAPPINGS[t];
+      }
+
+      // ② 复杂特殊表优先识别（防止被短名劫持）
+      if (t.includes('拉延调试工艺卡')) {
+        return FORM_CELL_MAPPINGS['拉延调试工艺卡'];
+      }
+      if (t.includes('结构FMC审核记录表') || t.includes('结构正式图审核记录表')) {
+        return FORM_CELL_MAPPINGS['_STRUCTURE_AUDIT_GROUP'];
+      }
+      if (t.includes('设计重大风险') || t.includes('设计重大分析')) {
+        return FORM_CELL_MAPPINGS['设计重大风险排查表'];
+      }
+
+      // ③ 通用工艺表匹配（严格判断，不误伤其他表）
+      const commonKeys = ['落料', '拉延', '后工序', '包边', '25条图纸点检表'];
+      if (commonKeys.some(k => t === k || t.startsWith(k + '_') || t.startsWith(k + '-'))) {
+        return FORM_CELL_MAPPINGS['_COMMON_PROCESS_GROUP'];
+      }
+
+      // ④ 其余模糊匹配兜底
+      for (const [key, rules] of Object.entries(FORM_CELL_MAPPINGS)) {
+        if (!key.startsWith('_') && (t.includes(key) || key.includes(t))) {
+          return rules;
+        }
+      }
+      return null;
+    }
+
+    // 6. 核心自动回填执行函数
+    // ====== 【手术刀调试版：带全链路探针与双重写入保障的回填引擎】 ======
+    function autoFillFormMetadata(documentType, metaData) {
+      console.group(`%c🔍 [AutoFill 诊断探针] 开始检测表单回填 -> [${documentType}]`, "color: #0d6efd; font-weight: bold; font-size: 13px;");
+      console.log("1. 接收到的元数据 (metaData):", metaData);
+
+      if (!window.luckysheet) {
+        console.error("❌ Luckysheet 引擎实例不存在！");
+        console.groupEnd();
+        return;
+      }
+      if (!metaData || Object.keys(metaData).length === 0) {
+        console.error("❌ 元数据为空，无法进行填充！请检查父组件 metaData 传递是否就绪。");
+        console.groupEnd();
+        return;
+      }
+
+      const rules = getRulesForDocType(documentType);
+      console.log("2. 匹配到的规则列表:", rules);
+
+      if (!rules || rules.length === 0) {
+        console.warn(`⚠️ 未能匹配到 [${documentType}] 的回填规则，请检查文件名与规则别名！`);
+        console.groupEnd();
+        return;
+      }
+
+      let fillCount = 0;
+      rules.forEach(rule => {
+        const coord = parseCellRef(rule.cell);
+        if (!coord) {
+          console.warn(`无法解析单元格坐标: ${rule.cell}`);
+          return;
+        }
+
+        const val = rule.get(metaData);
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+          try {
+            // 双重写入保障：同时调用 API 并直接更新底层 flowdata 矩阵
+            luckysheet.setCellValue(coord.r, coord.c, val);
+            
+            const flow = luckysheet.flowdata();
+            if (flow && flow[coord.r] && flow[coord.r][coord.c]) {
+              flow[coord.r][coord.c].v = val;
+              flow[coord.r][coord.c].m = String(val);
+            }
+
+            console.log(`%c✔ 写入成功 [${rule.cell}] (行:${coord.r}, 列:${coord.c}) -> "${val}"`, "color: #52c41a;");
+            fillCount++;
+          } catch (err) {
+            console.error(`✖ 写入单元格 ${rule.cell} 失败:`, err);
+          }
+        } else {
+          console.log(`⚪ 跳过 [${rule.cell}]：表单中对应字段值为空`);
+        }
+      });
+
+      console.log(`3. 自动填充完成，共写入 ${fillCount} 个单元格。`);
+      console.groupEnd();
+
+      try {
+        luckysheet.refresh();
+      } catch (e) {}
+    }
     /**
      * 恢复行高函数
      */
@@ -762,6 +1084,11 @@
 
           console.log("[Iframe] Hooks 与初始化注册完成");
 
+          // ====== 【手术刀修改 2：在全表扫描与重算就绪后，执行自动回填】 ======
+          if (options && options.metaData && options.documentType) {
+            autoFillFormMetadata(options.documentType, options.metaData);
+          }
+
           if (window.parent) {
             window.parent.postMessage({ type: "LUCKYSHEET_RENDER_FINISHED", status: "success" }, "*");
           }
@@ -982,11 +1309,18 @@
       if (event.origin !== window.location.origin) return;
       const { type, payload } = event.data;
 
+      // ====== 【手术刀修改 3：将父级传递的 metaData 与 documentType 注入 options 中】 ======
       if (type === "LOAD_SHEET") {
+        const renderOptions = {
+          ...(payload.options || {}),
+          metaData: payload.metaData,
+          documentType: payload.documentType || payload.fileName
+        };
+
         if (payload.luckysheetData) {
-          renderSheet(payload.luckysheetData, payload.fileName, payload.options);
+          renderSheet(payload.luckysheetData, payload.fileName, renderOptions);
         } else {
-          loadSheetFromFile(payload.fileUrl, payload.fileName, payload.options);
+          loadSheetFromFile(payload.fileUrl, payload.fileName, renderOptions);
         }
       } else if (type === "GET_DATA_AND_IMAGES") {
         try {
