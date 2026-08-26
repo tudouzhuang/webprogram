@@ -69,9 +69,15 @@ public class SecurityConfig {
                                          "DESIGNER", "REVIEWER", "MANAGER", "ADMIN",
                                          "designer", "reviewer", "manager", "admin")
 
-                    // 允许 MANAGER 或 ADMIN 删除 process-records 与 problems
-                    .antMatchers(HttpMethod.DELETE, "/api/process-records/**", "/api/problems/**")
+                    // a. 删除整条过程记录：仍然严格限定为主管和管理员
+                    .antMatchers(HttpMethod.DELETE, "/api/process-records/**")
                         .hasAnyAuthority("ROLE_MANAGER", "ROLE_ADMIN", "MANAGER", "ADMIN", "manager", "admin")
+
+                    // b. 删除单个问题项：放开权限给设计员（自检纠错用）及审核员、主管、管理员
+                    .antMatchers(HttpMethod.DELETE, "/api/problems/**")
+                        .hasAnyAuthority("ROLE_DESIGNER", "ROLE_REVIEWER", "ROLE_MANAGER", "ROLE_ADMIN",
+                                         "DESIGNER", "REVIEWER", "MANAGER", "ADMIN",
+                                         "designer", "reviewer", "manager", "admin")
 
                     // 【保留您已有的 anyRequest 规则】
                     .anyRequest().authenticated()

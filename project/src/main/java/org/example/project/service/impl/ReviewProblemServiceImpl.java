@@ -99,10 +99,19 @@ public class ReviewProblemServiceImpl extends ServiceImpl<ReviewProblemMapper, R
     public void deleteProblem(Long problemId) {
         ReviewProblem problem = this.getById(problemId);
         if (problem != null) {
+            // ====== 【手术刀修改：权限鉴权——仅允许创建者本人或主管/管理员删除】 ======
+            User currentUser = (User) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+            boolean isManagerOrAdmin = currentUser.getAuthorities().stream().anyMatch(a ->
+                a.getAuthority().toUpperCase().contains("MANAGER") || a.getAuthority().toUpperCase().contains("ADMIN")
+            );
+
+            // 若不是管理员且不是该问题的创建人，直接拒绝删除
+            if (!isManagerOrAdmin && !problem.getCreatedByUserId().equals(currentUser.getId())) {
+                throw new IllegalStateException("您无权删除他人创建的问题记录！");
+            }
+
             // 1. 删除物理文件（如果存在）
-            // 删除原始问题截图
             deleteFileByWebPath(problem.getScreenshotPath());
-            // 【新增】删除修改后的证明截图
             deleteFileByWebPath(problem.getFixScreenshotPath());
 
             // 2. 删除数据库记录

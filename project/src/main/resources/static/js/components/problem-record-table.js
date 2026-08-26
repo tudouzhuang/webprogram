@@ -202,7 +202,26 @@ const ProblemRecordTable = {
             });
         },
 
-        handleDelete(id) {
+        // ====== 【判断当前用户是否为创建者】 ======
+        isCreator(row) {
+            if (!this.currentUser || !row) return false;
+            const currentName = this.currentUser.username || this.currentUser.name;
+            const currentId = this.currentUser.id || this.currentUser.userId;
+            
+            const matchName = currentName && row.createdByUsername && (currentName === row.createdByUsername);
+            const matchId = currentId && row.createdByUserId && (String(currentId) === String(row.createdByUserId));
+            
+            return Boolean(matchName || matchId);
+        },
+
+        handleDelete(rowOrId) {
+            const id = typeof rowOrId === 'object' ? rowOrId.id : rowOrId;
+            const row = typeof rowOrId === 'object' ? rowOrId : this.problems.find(p => p.id === id);
+
+            if (this.isDesignerMode && row && !this.isCreator(row) && !this.isAdmin) {
+                return this.$message.warning('您只能删除由您自己创建的问题！');
+            }
+
             this.$confirm('确认删除此记录及其截图吗？', '提示', { type: 'warning' })
                 .then(() => axios.delete(`/api/problems/${id}`))
                 .then(() => {
@@ -504,20 +523,30 @@ const ProblemRecordTable = {
 
                                 <span v-else class="text-muted small">已存档</span>
                             </div>
-                                                        <div v-if="isDesignerMode">
-                                <el-button 
-                                    v-if="scope.row.status === 'OPEN' && canEditProblem(scope.row)"
-                                    size="mini" type="primary" icon="el-icon-check" 
-                                    @click="handleResolve(scope.row)">
-                                    解决
-                                </el-button>
-                                <el-tooltip v-else-if="scope.row.status === 'OPEN' && !canEditProblem(scope.row)" effect="dark" content="非当前用户，请勿修改" placement="top">
+                            <div v-if="isDesignerMode" class="d-flex justify-content-center align-items-center" style="gap: 6px;">
+                                <template v-if="scope.row.status === 'OPEN'">
+                                    <!-- 仅自己创建的问题显示红色圆形删除按钮 -->
                                     <el-button 
-                                        size="mini" type="info" icon="el-icon-check" disabled>
+                                        v-if="isCreator(scope.row)" 
+                                        size="mini" 
+                                        type="danger" 
+                                        icon="el-icon-delete" 
+                                        circle 
+                                        title="删除问题" 
+                                        @click="handleDelete(scope.row)">
+                                    </el-button>
+
+                                    <!-- 解决按钮 -->
+                                    <el-button 
+                                        size="mini" 
+                                        type="primary" 
+                                        icon="el-icon-check" 
+                                        @click="handleResolve(scope.row)">
                                         解决
                                     </el-button>
-                                </el-tooltip>
-                                <span v-else-if="!isReviewerMode" class="text-muted small">
+                                </template>
+
+                                <span v-else class="text-muted small">
                                     {{ scope.row.status === 'RESOLVED' ? '等待复核' : '已完成' }}
                                 </span>
                             </div>
