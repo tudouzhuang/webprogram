@@ -678,6 +678,7 @@ Vue.component("project-planning-panel", {
         },
 
         // --- 核心：加载逻辑 (优化版：自动处理已分割文件) ---
+// --- 核心：加载逻辑 (手术刀优化版：全屏自动分割与秒开子Sheet) ---
         handleTabClick() {
             let file = this.planningDocuments.find(f => f.id.toString() === this.activeFileId);
             if (!file) return;
@@ -687,41 +688,33 @@ Vue.component("project-planning-panel", {
             this.isPreviewAbandoned = false;
             if (this.previewTimer) clearTimeout(this.previewTimer);
 
-            // A. 如果是已经拆分的子文件 -> 直接加载
+            // A. 如果当前点击的就是拆分出的子文件 -> 直接全屏渲染
             if (file.documentType === 'SPLIT_CHILD_SHEET' || /_\d+\.xlsx$/.test(file.fileName)) {
                 this.loadActiveFileToFullscreen();
                 return;
             }
 
-            // B. 检查是否是大文件
-            const size = file.fileSize || file.size || 0;
-            const THRESHOLD = 20 * 1024 * 1024; // 20MB
+            // B. 如果是主策划书文件 (PLANNING_DOCUMENT)
+            if (file.documentType && file.documentType.startsWith('PLANNING_DOCUMENT')) {
+                const children = this.getChildFiles(file.id);
 
-            if (size > THRESHOLD) {
-                // 检查是否已存在分割后的子文件
-                const firstChild = this.fileList.find(f => f.parentId === file.id);
-
-                if (firstChild) {
-                    // 【优化体验】如果找到了子文件，不要报错拦截，直接自动切过去！
-                    this.$message.success('检测到该文件已优化，正在为您打开第一个子 Sheet...');
+                // 情况 1：已存在分割后的子文件 -> 展开目录并秒开第 1 个子 Sheet
+                if (children.length > 0) {
                     this.$set(this.expandedFiles, file.id, true);
-                    // 切换选中 ID 为第一个子文件
-                    this.activeFileId = firstChild.id.toString();
-
-                    // 递归调用自己，重新走流程加载子文件
+                    this.activeFileId = children[0].id.toString();
                     this.$nextTick(() => {
                         this.handleTabClick();
                     });
                     return;
                 }
 
-                // 如果是大文件且没分割，显示分割引导页
-                this.$message.info('文件较大，需要进行智能分割...');
+                // 情况 2：尚未分割 -> 不加载大文件，直接自动启动智能分割
+                this.$message.info('正在为您自动进行智能分割以获得流畅浏览体验...');
                 this.handleSplitFile(file);
                 return;
             }
 
-            // C. 普通文件 -> 正常加载
+            // C. 其他普通文件兜底
             this.previewWithTimeout(file);
         },
         previewWithTimeout(file) {
@@ -757,6 +750,7 @@ Vue.component("project-planning-panel", {
         loadActiveFileToFullscreen() {
             const file = this.planningDocuments.find(f => f.id.toString() === this.activeFileId);
             if (!file) return;
+            this.isLoadingSheet = true;
 
             // 【修复点】定义 previewingFileName
             this.previewingFileName = this.getCleanFileName(file);
@@ -874,14 +868,13 @@ Vue.component("project-planning-panel", {
         // 【修改后】监听 Iframe 发来的消息
         messageEventListener(event) {
             if (!event || !event.data) return;
+            const iframe = this.$refs.fullscreenIframe;
+            if (!iframe || event.source !== iframe.contentWindow || event.origin !== window.location.origin) return;
             const data = event.data;
 
             if (data.type === 'LUCKYSHEET_RENDER_FINISHED' || data.type === 'LUCKYSHEET_SUCCESS') {
 
                 console.log('[Message] 收到 Iframe 加载完成信号');
-
-                // 1. 核心注入点：传入 iframe 的 window 对象 (即 event.source)
-                this.injectZoomHandler(event.source); // ← [插入这行代码]
 
                 if (this.isPreviewAbandoned) {
                     console.warn('[Preview] 加载过慢，超时逻辑已触发，忽略本次渲染结果。');
@@ -895,6 +888,17 @@ Vue.component("project-planning-panel", {
                 }
 
                 this.isLoadingSheet = false;
+                if (data.status === 'error') {
+                    this.$notify.error({
+                        title: '表格加载失败',
+                        message: data.message || '当前工作表无法渲染，请下载源文件查看。',
+                        duration: 6000
+                    });
+                    return;
+                }
+
+                // 仅在渲染成功后注入缩放处理，避免操作半初始化的 Luckysheet。
+                this.injectZoomHandler(event.source);
             }
         },
 
@@ -985,20 +989,18 @@ Vue.component("project-planning-panel", {
         },
 
         // 【新增】最后 10% 的缓冲动画 (1秒跑1%)
+// 【手术刀修改】分割完毕后自动定位并加载第 1 个子 Sheet
         runFinalTenSeconds() {
             const self = this;
             if (self._fakeTimer) clearInterval(self._fakeTimer);
 
             self._fakeTimer = setInterval(() => {
-                // 每秒 +1%
                 if (self.splitProgress < 100) {
                     self.splitProgress += 1;
                 } else {
-                    // === 跑满 100% ===
                     clearInterval(self._fakeTimer);
-                    self.progressStatus = 'success'; // 变绿
+                    self.progressStatus = 'success';
 
-                    // 弹出最终完成框
                     self.$alert('文件数据已全部加载就绪。', '加载完成', {
                         confirmButtonText: '确定',
                         type: 'success',
@@ -1006,11 +1008,15 @@ Vue.component("project-planning-panel", {
                         callback: () => {
                             self.showProgressDialog = false;
                             self.isSplitting = false;
-                            self.fetchData(); // 刷新列表
+                            // 刷新列表并在 DOM 就绪后自动打开第 1 个子表
+                            self.fetchData();
+                            setTimeout(() => {
+                                self.handleTabClick();
+                            }, 500);
                         }
                     });
                 }
-            }, 1000); // 1000ms = 1秒
+            }, 1000);
         },
         handleConfirmPartialSuccess() {
             this.showProgressDialog = false;
@@ -1093,6 +1099,7 @@ Vue.component("project-planning-panel", {
         },
 
         // 【新增】通用批量删除辅助函数
+// 【手术刀修复版】两阶段防外键冲突批量删除
         async executeBatchDelete(filesToDelete, loadingMsg) {
             if (!filesToDelete || filesToDelete.length === 0) {
                 this.$message.info("没有需要删除的文件。");
@@ -1100,23 +1107,52 @@ Vue.component("project-planning-panel", {
             }
 
             const loading = this.$loading({ lock: true, text: loadingMsg });
+            
+            // 单文件删除原子操作（兼容 404 级联已删与项目路径降级）
+            const deleteSingleFile = async (f) => {
+                try {
+                    await axios.delete(`/api/files/${f.id}`);
+                } catch (err) {
+                    // 若后端已在主文件删除中被级联清理 (404/400)，直接放行视为成功
+                    if (err.response && (err.response.status === 404 || err.response.status === 400)) {
+                        return;
+                    }
+                    // 若接口需要挂载在项目维度下，自动降级重试
+                    if (err.response && err.response.status === 405) {
+                        await axios.delete(`/api/projects/${this.projectId}/files/${f.id}`);
+                        return;
+                    }
+                    throw err;
+                }
+            };
+
             try {
-                // 并发执行删除请求
-                await Promise.all(filesToDelete.map(f => axios.delete(`/api/files/${f.id}`)));
+                // 1. 严格拆分：必须先删全部子文件，解除外键引用
+                const children = filesToDelete.filter(f => f.parentId != null);
+                const parents = filesToDelete.filter(f => f.parentId == null);
+
+                // 阶段一：并行清理所有关联子表
+                if (children.length > 0) {
+                    await Promise.all(children.map(f => deleteSingleFile(f)));
+                }
+
+                // 阶段二：安全删除主表记录（已无外键阻碍）
+                if (parents.length > 0) {
+                    await Promise.all(parents.map(f => deleteSingleFile(f)));
+                }
 
                 this.$message.success('清理操作完成');
 
-                // 如果当前选中的文件被删除了，重置选中状态
+                // 状态重置：若被删文件包含当前正激活的项，关闭阅读弹窗
                 if (filesToDelete.some(f => f.id.toString() === this.activeFileId)) {
                     this.activeFileId = '';
-                    this.showFullscreenModal = false; // 如果在全屏模式下删除了主文件，最好关闭弹窗
+                    this.showFullscreenModal = false;
                 }
 
-                // 刷新列表
                 this.fetchData();
             } catch (e) {
-                console.error(e);
-                this.$message.error('删除过程中出现错误，请重试');
+                console.error('[Delete Error]', e);
+                this.$message.error('删除失败: ' + (e.response?.data?.message || '服务器处理异常'));
             } finally {
                 loading.close();
             }

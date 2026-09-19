@@ -127,6 +127,74 @@
     const container = document.getElementById("luckysheet-container");
     let originalDataValidation = {};
     let originalRowlen = {};
+    let activeLoadRequestId = 0;
+    const PARSE_TIMEOUT_MS = 45000;
+
+    function postRenderStatus(status, message, details = {}) {
+      if (!window.parent) return;
+      window.parent.postMessage({
+        type: "LUCKYSHEET_RENDER_FINISHED",
+        status,
+        message,
+        ...details,
+      }, window.location.origin);
+    }
+
+    function showLoadError(message) {
+      container.innerHTML = `
+        <div style="display:flex;flex-direction:column;justify-content:center;align-items:center;height:100%;background:#fff2f0;color:#cf1322;padding:20px;text-align:center;">
+          <h3 style="margin-bottom:10px;font-size:18px;">表格加载失败</h3>
+          <p style="font-size:14px;color:#666;">${message}</p>
+        </div>
+      `;
+      postRenderStatus("error", message);
+    }
+
+    function withTimeout(promise, timeoutMs) {
+      let timer = null;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("TIMEOUT")), timeoutMs);
+      });
+      return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    }
+
+    // postMessage already creates an isolated copy. Clone only structures that
+    // this loader mutates; retaining image src strings avoids a second multi-MB
+    // JSON serialization for image-heavy worksheets.
+    function cloneSheetsForRender(sheets) {
+      return sheets.map((sheet) => {
+        const config = sheet && sheet.config ? sheet.config : {};
+        return {
+          ...sheet,
+          data: Array.isArray(sheet.data)
+            ? sheet.data.map((row) => Array.isArray(row) ? row.slice() : row)
+            : sheet.data,
+          celldata: Array.isArray(sheet.celldata)
+            ? sheet.celldata.map((cell) => cell ? { ...cell, v: cell.v ? { ...cell.v } : cell.v } : cell)
+            : sheet.celldata,
+          images: sheet.images && typeof sheet.images === "object"
+            ? Object.fromEntries(Object.entries(sheet.images).map(([key, image]) => [
+                key,
+                image ? {
+                  ...image,
+                  border: image.border ? { ...image.border } : image.border,
+                  crop: image.crop ? { ...image.crop } : image.crop,
+                  default: image.default ? { ...image.default } : image.default,
+                } : image,
+              ]))
+            : sheet.images,
+          config: {
+            ...config,
+            merge: config.merge ? { ...config.merge } : config.merge,
+            rowlen: config.rowlen ? { ...config.rowlen } : config.rowlen,
+            columnlen: config.columnlen ? { ...config.columnlen } : config.columnlen,
+            colhidden: config.colhidden ? { ...config.colhidden } : config.colhidden,
+            customWidth: config.customWidth ? { ...config.customWidth } : config.customWidth,
+            borderInfo: Array.isArray(config.borderInfo) ? config.borderInfo.slice() : config.borderInfo,
+          },
+        };
+      });
+    }
 
     // --- [3. 辅助函数定义] ---
     // 1. 将 Excel 单元格坐标 (如 "C18", "O3", "AA1") 自动转换为 0 索引的 { r, c }
@@ -141,6 +209,131 @@
         c = c * 26 + (colStr.charCodeAt(i) - 64);
       }
       return { r: rowNum - 1, c: c - 1 };
+    }
+
+    // Excel permits a style or merge range to cover XFD. That range is not the
+    // same thing as the sheet's used width, so normalize it before Luckysheet
+    // creates a dense matrix from the declared column count.
+    function normalizeWorksheetDimensions(sheet) {
+      if (!sheet || typeof sheet !== 'object') return;
+      if (!sheet.config) sheet.config = {};
+
+      let declaredColumn = Number.isFinite(Number(sheet.column)) ? Number(sheet.column) : 0;
+      const columnConfig = ["columnlen", "colhidden", "customWidth"];
+      columnConfig.forEach((name) => {
+        const config = sheet.config[name];
+        if (!config || typeof config !== 'object') return;
+        Object.keys(config).forEach((key) => {
+          const column = Number(key);
+          if (Number.isInteger(column) && column >= 0) {
+            declaredColumn = Math.max(declaredColumn, column + 1);
+          }
+        });
+      });
+
+      const merges = sheet.config.merge && typeof sheet.config.merge === 'object'
+        ? sheet.config.merge
+        : {};
+      Object.keys(merges).forEach((key) => {
+        const merge = merges[key];
+        if (!merge) return;
+        const end = Number(merge.c) + Number(merge.cs);
+        if (Number.isFinite(end)) declaredColumn = Math.max(declaredColumn, end);
+      });
+
+      if (declaredColumn <= 1024) return;
+
+      let usedColumn = 0;
+      const includeCoordinate = (r, c) => {
+        if (Number.isInteger(r) && Number.isInteger(c) && r >= 0 && c >= 0) {
+          usedColumn = Math.max(usedColumn, c + 1);
+        }
+      };
+
+      if (Array.isArray(sheet.celldata)) {
+        sheet.celldata.forEach((cell) => {
+          if (cell) includeCoordinate(Number(cell.r), Number(cell.c));
+        });
+      }
+
+      if (Array.isArray(sheet.calcChain)) {
+        sheet.calcChain.forEach((cell) => {
+          if (cell) includeCoordinate(Number(cell.r), Number(cell.c));
+        });
+      }
+
+      if (sheet.dataVerification && typeof sheet.dataVerification === 'object') {
+        Object.keys(sheet.dataVerification).forEach((key) => {
+          const match = key.match(/^(\d+)_(\d+)$/);
+          if (match) includeCoordinate(Number(match[1]), Number(match[2]));
+        });
+      }
+
+      if (sheet.images && typeof sheet.images === 'object') {
+        Object.keys(sheet.images).forEach((key) => {
+          const image = sheet.images[key];
+          if (!image) return;
+          if (Number.isInteger(Number(image.fromCol))) {
+            usedColumn = Math.max(usedColumn, Number(image.fromCol) + 1);
+          }
+          if (Number.isInteger(Number(image.toCol))) {
+            usedColumn = Math.max(usedColumn, Number(image.toCol) + 1);
+          }
+        });
+      }
+
+      // Normal merges carry real layout information. An entire-row merge such
+      // as A53:XFD57 is treated as a formatting artifact and clipped later.
+      Object.keys(merges).forEach((key) => {
+        const merge = merges[key];
+        if (!merge) return;
+        const start = Number(merge.c);
+        const span = Number(merge.cs);
+        if (Number.isInteger(start) && Number.isInteger(span) && span > 0 && span <= 1024) {
+          usedColumn = Math.max(usedColumn, start + span);
+        }
+      });
+
+      const targetColumn = Math.max(20, usedColumn || 1);
+      if (targetColumn >= declaredColumn) return;
+
+      sheet.column = targetColumn;
+      if (Array.isArray(sheet.data)) {
+        sheet.data.forEach((row, index) => {
+          if (Array.isArray(row) && row.length > targetColumn) {
+            sheet.data[index] = row.slice(0, targetColumn);
+          }
+        });
+      }
+
+      columnConfig.forEach((name) => {
+        const config = sheet.config[name];
+        if (!config || typeof config !== 'object') return;
+        Object.keys(config).forEach((key) => {
+          if (Number(key) >= targetColumn) delete config[key];
+        });
+      });
+
+      Object.keys(merges).forEach((key) => {
+        const merge = merges[key];
+        if (!merge) {
+          delete merges[key];
+          return;
+        }
+        const start = Number(merge.c);
+        const span = Number(merge.cs);
+        if (!Number.isInteger(start) || !Number.isInteger(span) || start >= targetColumn) {
+          delete merges[key];
+          return;
+        }
+        if (start + span > targetColumn) merge.cs = targetColumn - start;
+      });
+
+      if (Array.isArray(sheet.celldata)) {
+        sheet.celldata = sheet.celldata.filter((cell) => !cell || Number(cell.c) < targetColumn);
+      }
+
+      console.warn(`[Iframe Fix] Sheet "${sheet.name}" 的异常列范围已从 ${declaredColumn} 收缩为 ${targetColumn}`);
     }
 
     // 2. 日期格式化工具 (YYYY-MM-DD)
@@ -706,12 +899,11 @@
           },
         ];
       } else {
-        try {
-          validData = JSON.parse(JSON.stringify(validData));
-        } catch (e) {
-          console.error("数据深拷贝失败:", e);
-        }
+        validData = cloneSheetsForRender(validData);
       }
+
+      // Must run before any dense data matrix is allocated below.
+      validData.forEach(normalizeWorksheetDimensions);
 
       // ======= 【数据验证下拉框重力锁 - 加载层恢复】 =======
       validData.forEach((sheet) => {
@@ -999,15 +1191,6 @@
         ...options,
       };
 
-      if (luckysheetData && Array.isArray(luckysheetData)) {
-        luckysheetData.forEach((sheet) => {
-          if (sheet.drawing) {
-            console.warn(`⚠️ 警告：Sheet "${sheet.name}" 包含复杂的图形对象，已剥离。`);
-            delete sheet.drawing;
-          }
-        });
-      }
-
       requestAnimationFrame(() => {
         try {
           console.log(`[Iframe] 准备创建 Luckysheet 实例...`);
@@ -1017,6 +1200,7 @@
           window.luckysheet.create(finalOptions);
         } catch (createError) {
           console.error("🔥 创建 Luckysheet 实例失败:", createError);
+          showLoadError("浏览器渲染表格时发生异常，请尝试下载源文件查看。");
         }
       });
 
@@ -1089,11 +1273,10 @@
             autoFillFormMetadata(options.documentType, options.metaData);
           }
 
-          if (window.parent) {
-            window.parent.postMessage({ type: "LUCKYSHEET_RENDER_FINISHED", status: "success" }, "*");
-          }
+          postRenderStatus("success", "表格加载完成");
         } catch (e) {
           console.error(`[Iframe] 延迟配置阶段致命失败:`, e);
+          showLoadError("表格已解析，但初始化交互功能失败。");
         }
       }, 500);
     }
@@ -1102,6 +1285,8 @@
      * 从文件URL加载数据
      */
     function loadSheetFromFile(fileUrl, fileName, options) {
+      const requestId = options && options.loadRequestId;
+      const isCurrentRequest = () => requestId === activeLoadRequestId;
       container.innerHTML = `<div class="loader">正在加载数据...</div>`;
 
       fetch(fileUrl)
@@ -1111,6 +1296,7 @@
 
           return response.json()
             .then((jsonData) => {
+              if (!isCurrentRequest()) return;
               console.log("[Iframe] ✅ 成功将响应解析为JSON！");
               const dataToRender = Array.isArray(jsonData) ? jsonData : jsonData.sheets || [];
               renderSheet(dataToRender, fileName, options);
@@ -1138,10 +1324,6 @@
                     reader.readAsText(fileBlob);
                   }
 
-                  const timeoutPromise = new Promise((_, reject) => {
-                    setTimeout(() => { reject(new Error("TIMEOUT")); }, 1000000);
-                  });
-
                   const parsingPromise = new Promise((resolve, reject) => {
                     try {
                       LuckyExcel.transformExcelToLucky(
@@ -1152,7 +1334,7 @@
                             exportJson.sheets.forEach((sheet, index) => {
                               console.log(`📄 Sheet [${index}] 名称: ${sheet.name}`);
                               if (!sheet.dataVerification) {
-                                console.error(`   ❌ 该 Sheet 完全没有 dataVerification 字段！`);
+                                console.warn(`   该 Sheet 没有 dataValidation 规则，将按普通表格渲染。`);
                               }
                             });
                           }
@@ -1175,12 +1357,14 @@
                     }
                   });
 
-                  return Promise.race([parsingPromise, timeoutPromise]);
+                  return withTimeout(parsingPromise, PARSE_TIMEOUT_MS);
                 })
                 .then(async (exportJson) => {
+                  if (!isCurrentRequest()) return;
                   console.log("[Iframe] ✅ LuckyExcel 解析二进制文件成功！");
                   const sheets = exportJson.sheets || [];
                   const name = (exportJson.info && exportJson.info.name) || fileName;
+                  sheets.forEach(normalizeWorksheetDimensions);
 
                   // 🔥【ExcelJS 底层重力破译锁】：对开源失明库进行深度补盲，强行榨取下拉框规则
                   try {
@@ -1196,9 +1380,18 @@
                         if (!targetSheet.dataVerification) targetSheet.dataVerification = {};
 
                         // 弃用 eachRow 迭代器，改用绝对矩阵横纵标尺，确保没有任何空置格子被漏掉
-                        for (let rIdx = 1; rIdx <= worksheet.rowCount; rIdx++) {
+                        const maxRows = Math.min(
+                          worksheet.rowCount,
+                          Number(targetSheet.row) || worksheet.rowCount,
+                        );
+                        const maxCols = Math.min(
+                          worksheet.columnCount,
+                          Number(targetSheet.column) || worksheet.columnCount,
+                        );
+
+                        for (let rIdx = 1; rIdx <= maxRows; rIdx++) {
                           const row = worksheet.getRow(rIdx);
-                          for (let cIdx = 1; cIdx <= worksheet.columnCount; cIdx++) {
+                          for (let cIdx = 1; cIdx <= maxCols; cIdx++) {
                             const cell = row.getCell(cIdx); // 即使 cell 为空，ExcelJS 也会返回对象
 
                             if (cell && cell.dataValidation && cell.dataValidation.type === "list") {
@@ -1233,20 +1426,19 @@
                   renderSheet(sheets, name, options);
                 })
                 .catch((err) => {
+                  if (!isCurrentRequest()) return;
                   console.error("[Iframe] ❌ 解析最终失败:", err);
-                  let displayMsg = "此表格格式有问题，无法解析";
-                  container.innerHTML = `
-                            <div style="display:flex;flex-direction:column;justify-content:center;align-items:center;height:100%;background:#fff2f0;color:#cf1322;padding:20px;text-align:center;">
-                                <h3 style="margin-bottom:10px;font-size:18px;">❌ ${displayMsg}</h3>
-                            </div>
-                        `;
-                  window.parent.postMessage({ type: "LUCKYSHEET_RENDER_FINISHED", status: "error", message: displayMsg }, window.location.origin);
+                  const displayMsg = err && err.message === "TIMEOUT"
+                    ? "解析超过45秒，已停止等待。建议下载源文件或重新执行智能分割。"
+                    : "此表格格式有问题，无法解析。建议下载源文件检查复杂图形。";
+                  showLoadError(displayMsg);
                 });
             });
         })
         .catch((error) => {
+          if (!isCurrentRequest()) return;
           console.error("[Iframe] ❌ 加载文件失败:", error);
-          container.innerHTML = `<div class="loader">文件加载失败。</div>`;
+          showLoadError("文件获取失败，请检查网络连接或文件是否仍然存在。");
         });
     }
 
@@ -1311,8 +1503,10 @@
 
       // ====== 【手术刀修改 3：将父级传递的 metaData 与 documentType 注入 options 中】 ======
       if (type === "LOAD_SHEET") {
+        activeLoadRequestId += 1;
         const renderOptions = {
           ...(payload.options || {}),
+          loadRequestId: activeLoadRequestId,
           metaData: payload.metaData,
           documentType: payload.documentType || payload.fileName
         };

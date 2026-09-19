@@ -18760,7 +18760,7 @@
       };
     
       LuckyFile.prototype.imagePositionCaculation = function (sheet) {
-        var images = sheet.images,
+        var images = sheet.images || {},
             defaultColWidth = sheet.defaultColWidth,
             defaultRowHeight = sheet.defaultRowHeight;
         var colhidden = {};
@@ -18850,9 +18850,6 @@
           }
     
           cy_n = cy_n + toRowOff - y_n;
-          console.log(defaultColWidth, colhidden, columnlen);
-          console.log(fromCol, this.columnWidthSet[fromCol], fromColOff);
-          console.log(toCol, this.columnWidthSet[toCol], toColOff, JSON.stringify(this.columnWidthSet));
           imageObject.originWidth = cx_n;
           imageObject.originHeight = cy_n;
           imageObject.crop.height = cy_n;
@@ -18863,7 +18860,13 @@
           imageObject["default"].width = cx_n;
         }
     
-        console.log(this.columnWidthSet, this.rowHeightSet);
+        if (Object.keys(images).length > 0) {
+          console.log("[LuckyExcel] image positions calculated", {
+            imageCount: Object.keys(images).length,
+            columnCount: this.columnWidthSet.length,
+            rowCount: this.rowHeightSet.length
+          });
+        }
       };
       /**
       * @return drawing file string
@@ -19133,6 +19136,16 @@
               "emf": 1
             }) {
               if (suffix == "emf") {
+                var emfSource = files[fileKey];
+                var emfSize = emfSource == null ? 0 : emfSource.byteLength || emfSource.length || 0;
+                // Large EMF drawings are optional presentation content, but
+                // decoding them synchronously can block the whole page for a
+                // long time. Keep the worksheet usable and skip only that
+                // oversized vector image.
+                if (emfSize > 1024 * 1024) {
+                  console.warn("[LuckyExcel] Skipped oversized EMF image:", fileKey, emfSize);
+                  continue;
+                }
                 var pNum = 0; // number of the page, that you want to render
     
                 var scale = 1; // the scale of the document
@@ -19148,8 +19161,15 @@
                   out[inp[p]] = p.slice(stt);
                 }
     
-                emf_1.FromEMF.Parse(files[fileKey], wrt);
-                this.images[fileKey] = wrt.canvas.toDataURL("image/png");
+                // EMF is optional drawing content. Some Excel/WPS-generated
+                // records are outside LuckyExcel's supported EMF subset.
+                // Preserve the sheet and the other images if one EMF fails.
+                try {
+                  emf_1.FromEMF.Parse(files[fileKey], wrt);
+                  this.images[fileKey] = wrt.canvas.toDataURL("image/png");
+                } catch (emfError) {
+                  console.warn("[LuckyExcel] Skipped unsupported EMF image:", fileKey, emfError);
+                }
               } else {
                 this.images[fileKey] = files[fileKey];
               }
@@ -19312,6 +19332,10 @@
         _this.defaultColWidth = method_1.getColumnWidthPixel(parseFloat(defaultColWidth));
         _this.defaultRowHeight = method_1.getRowHeightPixel(parseFloat(defaultRowHeight));
     
+        // Excel/WPS may apply a default style through XFD even when the sheet
+        // only contains a small used range. Do not expand that style to 16,384
+        // Luckysheet columns.
+        _this.maxUsedColumn = _this.getEffectiveColumnLimit();
         _this.generateConfigColumnLenAndHidden();
     
         var cellOtherInfo = _this.generateConfigRowLenAndHiddenAddCell();
@@ -19416,11 +19440,14 @@
             }
     
             var range = method_1.getcellrange(ref, _this.sheetList, sheetId);
+            if (range == null || range.column[0] >= _this.maxUsedColumn) {
+              continue;
+            }
             var mergeValue = new LuckyBase_1.LuckySheetConfigMerge();
             mergeValue.r = range.row[0];
             mergeValue.c = range.column[0];
             mergeValue.rs = range.row[1] - range.row[0] + 1;
-            mergeValue.cs = range.column[1] - range.column[0] + 1;
+            mergeValue.cs = Math.min(range.column[1], _this.maxUsedColumn - 1) - range.column[0] + 1;
     
             if (_this.config.merge == null) {
               _this.config.merge = {};
@@ -19517,6 +19544,7 @@
               }
             }
           }
+          _this.parseDrawingShapes(drawingFile);
         }
     
         return _this;
@@ -19530,6 +19558,535 @@
         return parseInt(ele[0].value);
       };
     
+      LuckySheet.prototype.getDirectDrawingElements = function (source, tag) {
+        var open = "<" + tag;
+        var close = "</" + tag + ">";
+        var elements = [];
+        var cursor = 0;
+        var findOpen = function (text, from) {
+          var start = text.indexOf(open, from);
+          while (start >= 0) {
+            var boundary = text.charAt(start + open.length);
+            if (boundary === " " || boundary === ">" || boundary === "/") {
+              return start;
+            }
+            start = text.indexOf(open, start + open.length);
+          }
+          return -1;
+        };
+
+        while (cursor < source.length) {
+          var start = findOpen(source, cursor);
+          if (start < 0) break;
+          var openEnd = source.indexOf(">", start);
+          if (openEnd < 0) break;
+          if (source.charAt(openEnd - 1) === "/") {
+            elements.push(new ReadXml_1.Element(source.substring(start, openEnd + 1)));
+            cursor = openEnd + 1;
+            continue;
+          }
+
+          var depth = 1;
+          var scan = openEnd + 1;
+          while (depth > 0) {
+            var nextOpen = findOpen(source, scan);
+            var nextClose = source.indexOf(close, scan);
+            if (nextClose < 0) {
+              depth = 0;
+              scan = source.length;
+              break;
+            }
+            if (nextOpen >= 0 && nextOpen < nextClose) {
+              var nestedEnd = source.indexOf(">", nextOpen);
+              if (nestedEnd < 0) {
+                depth = 0;
+                scan = source.length;
+                break;
+              }
+              if (source.charAt(nestedEnd - 1) !== "/") depth++;
+              scan = nestedEnd + 1;
+            } else {
+              depth--;
+              scan = nextClose + close.length;
+            }
+          }
+
+          elements.push(new ReadXml_1.Element(source.substring(start, scan)));
+          cursor = scan;
+        }
+        return elements;
+      };
+      LuckySheet.prototype.getDrawingChildElements = function (source, tags) {
+        var wanted = {};
+        if (!Array.isArray(tags)) tags = [tags];
+        for (var i = 0; i < tags.length; i++) wanted[tags[i]] = true;
+
+        var elements = [];
+        var stack = [];
+        var topLevel = null;
+        var token = /<!--[\s\S]*?-->|<([A-Za-z_][\w:.-]*)(?:\s[^>]*)?>|<\/([A-Za-z_][\w:.-]*)\s*>/g;
+        var match;
+        while ((match = token.exec(source)) != null) {
+          if (match[0].indexOf("<!--") === 0) continue;
+
+          var openingName = match[1];
+          var closingName = match[2];
+          if (openingName) {
+            var selfClosing = /\/\s*>$/.test(match[0]);
+            if (stack.length === 0 && wanted[openingName]) {
+              topLevel = {
+                name: openingName,
+                start: match.index,
+                end: null
+              };
+            }
+            if (!selfClosing) {
+              stack.push(openingName);
+            } else if (stack.length === 0 && topLevel != null) {
+              topLevel.end = token.lastIndex;
+              elements.push(new ReadXml_1.Element(source.substring(topLevel.start, topLevel.end)));
+              topLevel = null;
+            }
+          } else if (closingName) {
+            if (stack.length > 0) stack.pop();
+            if (stack.length === 0 && topLevel != null && topLevel.name === closingName) {
+              topLevel.end = token.lastIndex;
+              elements.push(new ReadXml_1.Element(source.substring(topLevel.start, topLevel.end)));
+              topLevel = null;
+            }
+          }
+        }
+        return elements;
+      };
+      LuckySheet.prototype.getDrawingAttribute = function (element, name, fallback) {
+        if (element == null || element.attributeList == null) return fallback;
+        var value = element.attributeList[name];
+        return value == null || value === "" ? fallback : value;
+      };
+      LuckySheet.prototype.getDrawingColor = function (element, fallback) {
+        if (element == null) return fallback;
+        var colors = element.getInnerElements("a:srgbClr|a:schemeClr|a:sysClr");
+        if (colors == null || colors.length === 0) return fallback;
+        var color = colors[0].attributeList.val || colors[0].attributeList.lastClr;
+        if (color == null || color === "") return fallback;
+        color = String(color).replace(/[^0-9A-Fa-f]/g, "");
+        return color.length < 6 ? fallback : "#" + color.substring(color.length - 6);
+      };
+      LuckySheet.prototype.getDrawingFill = function (shape) {
+        var solidFill = this.getDirectDrawingElements(shape.elementString, "a:solidFill");
+        if (solidFill.length > 0) {
+          return this.getDrawingColor(solidFill[0], "none");
+        }
+        var noFill = this.getDirectDrawingElements(shape.elementString, "a:noFill");
+        return noFill.length > 0 ? "none" : "none";
+      };
+      LuckySheet.prototype.getDrawingLine = function (shape) {
+        var lines = shape.getInnerElements("a:ln");
+        if (lines == null || lines.length === 0) {
+          return { color: "none", width: 0, head: null, tail: null };
+        }
+        var line = lines[0];
+        var noFill = this.getDirectDrawingElements(line.elementString, "a:noFill");
+        var solidFill = this.getDirectDrawingElements(line.elementString, "a:solidFill");
+        var width = parseFloat(this.getDrawingAttribute(line, "w", "9525"));
+        return {
+          color: noFill != null && noFill.length > 0
+            ? "none"
+            : this.getDrawingColor(solidFill && solidFill[0], "#000000"),
+          width: isNaN(width) ? 1 : Math.max(1, width / 9525),
+          head: line.getInnerElements("a:headEnd"),
+          tail: line.getInnerElements("a:tailEnd")
+        };
+      };
+      LuckySheet.prototype.getDrawingTransform = function (element) {
+        var xfrms = element == null ? null : element.getInnerElements("a:xfrm");
+        var xfrm = xfrms && xfrms.length > 0 ? xfrms[0] : null;
+        var offs = xfrm == null ? null : xfrm.getInnerElements("a:off");
+        var exts = xfrm == null ? null : xfrm.getInnerElements("a:ext");
+        var off = offs && offs.length > 0 ? offs[0] : null;
+        var ext = exts && exts.length > 0 ? exts[0] : null;
+        return {
+          x: parseFloat(this.getDrawingAttribute(off, "x", "0")),
+          y: parseFloat(this.getDrawingAttribute(off, "y", "0")),
+          width: Math.max(1, parseFloat(this.getDrawingAttribute(ext, "cx", "1"))),
+          height: Math.max(1, parseFloat(this.getDrawingAttribute(ext, "cy", "1"))),
+          flipH: this.getDrawingAttribute(xfrm, "flipH", "0") === "1",
+          flipV: this.getDrawingAttribute(xfrm, "flipV", "0") === "1"
+        };
+      };
+      LuckySheet.prototype.getDrawingText = function (shape) {
+        var bodies = shape.getInnerElements("xdr:txBody");
+        if (bodies == null || bodies.length === 0) return null;
+        var body = bodies[0];
+        var paragraphs = body.getInnerElements("a:p");
+        var lines = [];
+        if (paragraphs != null && paragraphs.length > 0) {
+          for (var i = 0; i < paragraphs.length; i++) {
+            var texts = paragraphs[i].getInnerElements("a:t");
+            var line = "";
+            if (texts != null) {
+              for (var j = 0; j < texts.length; j++) line += texts[j].value || "";
+            }
+            lines.push(line);
+          }
+        } else {
+          var allTexts = body.getInnerElements("a:t");
+          if (allTexts != null) {
+            for (var k = 0; k < allTexts.length; k++) lines.push(allTexts[k].value || "");
+          }
+        }
+        if (lines.length === 0) return null;
+        var runs = body.getInnerElements("a:rPr");
+        var defaults = body.getInnerElements("a:defRPr");
+        var run = runs && runs.length > 0 ? runs[0] : (defaults && defaults.length > 0 ? defaults[0] : null);
+        var size = parseFloat(this.getDrawingAttribute(run, "sz", "1100")) / 100;
+        var latin = run == null ? [] : run.getInnerElements("a:latin");
+        var eastAsia = run == null ? [] : run.getInnerElements("a:ea");
+        var complexScript = run == null ? [] : run.getInnerElements("a:cs");
+        var bodyPrs = body.getInnerElements("a:bodyPr");
+        var bodyPr = bodyPrs && bodyPrs.length > 0 ? bodyPrs[0] : null;
+        return {
+          lines: lines,
+          color: this.getDrawingColor(run, "#000000"),
+          // DrawingML stores text size in hundredths of a point. SVG below
+          // uses the original EMU coordinate space, so convert points to EMU.
+          fontSize: (isNaN(size) ? 11 : Math.max(6, size)) * 12700,
+          fontFamily: this.getDrawingAttribute(latin && latin[0], "typeface",
+            this.getDrawingAttribute(eastAsia && eastAsia[0], "typeface",
+              this.getDrawingAttribute(complexScript && complexScript[0], "typeface", "Microsoft YaHei"))),
+          bold: this.getDrawingAttribute(run, "b", "0") === "1",
+          italic: this.getDrawingAttribute(run, "i", "0") === "1",
+          leftInset: parseFloat(this.getDrawingAttribute(bodyPr, "lIns", "91440")),
+          rightInset: parseFloat(this.getDrawingAttribute(bodyPr, "rIns", "91440")),
+          topInset: parseFloat(this.getDrawingAttribute(bodyPr, "tIns", "45720")),
+          bottomInset: parseFloat(this.getDrawingAttribute(bodyPr, "bIns", "45720")),
+          verticalAnchor: this.getDrawingAttribute(bodyPr, "anchor", "t")
+        };
+      };
+      LuckySheet.prototype.escapeDrawingText = function (value) {
+        return String(value == null ? "" : value)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&apos;");
+      };
+      LuckySheet.prototype.getDrawingArrowMarker = function (end, id, color) {
+        if (end == null || end.length === 0) return "";
+        var type = this.getDrawingAttribute(end[0], "type", "none");
+        if (type === "none") return "";
+        return '<marker id="' + id + '" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth">' +
+          '<path d="M 0 0 L 8 4 L 0 8 z" fill="' + color + '"/></marker>';
+      };
+      LuckySheet.prototype.getDrawingArrowPolygon = function (preset, x, y, width, height) {
+        var left = x;
+        var top = y;
+        var right = x + width;
+        var bottom = y + height;
+        var middleX = x + width / 2;
+        var middleY = y + height / 2;
+        var shaft = Math.min(Math.abs(width), Math.abs(height)) * 0.28;
+
+        if (preset === "rightArrow") {
+          return left + "," + (middleY - shaft) + " " + (right - height * 0.36) + "," + (middleY - shaft) + " " +
+            (right - height * 0.36) + "," + top + " " + right + "," + middleY + " " +
+            (right - height * 0.36) + "," + bottom + " " + (right - height * 0.36) + "," + (middleY + shaft) + " " +
+            left + "," + (middleY + shaft);
+        }
+        if (preset === "leftArrow") {
+          return right + "," + (middleY - shaft) + " " + (left + height * 0.36) + "," + (middleY - shaft) + " " +
+            (left + height * 0.36) + "," + top + " " + left + "," + middleY + " " +
+            (left + height * 0.36) + "," + bottom + " " + (left + height * 0.36) + "," + (middleY + shaft) + " " +
+            right + "," + (middleY + shaft);
+        }
+        if (preset === "downArrow") {
+          return (middleX - shaft) + "," + top + " " + (middleX + shaft) + "," + top + " " +
+            (middleX + shaft) + "," + (bottom - width * 0.36) + " " + right + "," + (bottom - width * 0.36) + " " +
+            middleX + "," + bottom + " " + left + "," + (bottom - width * 0.36) + " " +
+            (middleX - shaft) + "," + (bottom - width * 0.36);
+        }
+        if (preset === "upArrow") {
+          return (middleX - shaft) + "," + bottom + " " + (middleX + shaft) + "," + bottom + " " +
+            (middleX + shaft) + "," + (top + width * 0.36) + " " + right + "," + (top + width * 0.36) + " " +
+            middleX + "," + top + " " + left + "," + (top + width * 0.36) + " " +
+            (middleX - shaft) + "," + (top + width * 0.36);
+        }
+        return null;
+      };
+      LuckySheet.prototype.wrapDrawingTextLine = function (line, maxWidth, fontSize) {
+        if (line == null || line === "" || maxWidth <= 0 || fontSize <= 0) return [line || ""];
+        var wrapped = [];
+        var buffer = "";
+        var usedWidth = 0;
+        var estimate = function (character) {
+          if (/\s/.test(character)) return fontSize * 0.32;
+          if (/[\u2E80-\u9FFF\uF900-\uFAFF]/.test(character)) return fontSize;
+          return fontSize * 0.56;
+        };
+        for (var i = 0; i < line.length; i++) {
+          var character = line.charAt(i);
+          var characterWidth = estimate(character);
+          if (buffer.length > 0 && usedWidth + characterWidth > maxWidth) {
+            wrapped.push(buffer);
+            buffer = "";
+            usedWidth = 0;
+          }
+          buffer += character;
+          usedWidth += characterWidth;
+        }
+        if (buffer.length > 0 || wrapped.length === 0) wrapped.push(buffer);
+        return wrapped;
+      };
+      LuckySheet.prototype.getDrawingShapeMarkup = function (shape, x, y, width, height, markerPrefix, originX, originY) {
+        originX = isFinite(originX) ? originX : 0;
+        originY = isFinite(originY) ? originY : 0;
+        var shapePrs = shape.getInnerElements("xdr:spPr");
+        var shapePr = shapePrs && shapePrs.length > 0 ? shapePrs[0] : shape;
+        var geometry = shapePr.getInnerElements("a:prstGeom");
+        var preset = geometry && geometry.length > 0 ? this.getDrawingAttribute(geometry[0], "prst", "rect") : "rect";
+        var fill = this.getDrawingFill(shapePr);
+        var line = this.getDrawingLine(shapePr);
+        var transform = this.getDrawingTransform(shapePr);
+        var left = transform.flipH ? x + width : x;
+        var top = transform.flipV ? y + height : y;
+        var right = transform.flipH ? x : x + width;
+        var bottom = transform.flipV ? y : y + height;
+        var markup = "";
+        var headId = markerPrefix + "_head";
+        var tailId = markerPrefix + "_tail";
+        if (line.head != null && line.head.length > 0) markup += this.getDrawingArrowMarker(line.head, headId, line.color);
+        if (line.tail != null && line.tail.length > 0) markup += this.getDrawingArrowMarker(line.tail, tailId, line.color);
+
+        if (preset === "ellipse") {
+          markup += '<ellipse cx="' + (x + width / 2) + '" cy="' + (y + height / 2) +
+            '" rx="' + Math.abs(width / 2) + '" ry="' + Math.abs(height / 2) +
+            '" fill="' + fill + '" stroke="' + line.color + '" stroke-width="' + line.width + '"/>';
+        } else if (preset === "line" || preset === "straightConnector1") {
+          markup += '<line x1="' + left + '" y1="' + top + '" x2="' + right + '" y2="' + bottom +
+            '" stroke="' + line.color + '" stroke-width="' + line.width + '" stroke-linecap="round"' +
+            (line.head != null && line.head.length > 0 ? ' marker-start="url(#' + headId + ')"' : "") +
+            (line.tail != null && line.tail.length > 0 ? ' marker-end="url(#' + tailId + ')"' : "") + '/>';
+        } else {
+          var arrowPoints = this.getDrawingArrowPolygon(preset, Math.min(left, right), Math.min(top, bottom), Math.abs(width), Math.abs(height));
+          if (arrowPoints != null) {
+            markup += '<polygon points="' + arrowPoints + '" fill="' + fill + '" stroke="' + line.color + '" stroke-width="' + line.width + '"/>';
+          } else {
+            markup += '<rect x="' + Math.min(left, right) + '" y="' + Math.min(top, bottom) +
+              '" width="' + Math.abs(width) + '" height="' + Math.abs(height) +
+              '" fill="' + fill + '" stroke="' + line.color + '" stroke-width="' + line.width + '"/>';
+          }
+        }
+
+        var text = this.getDrawingText(shape);
+        if (text != null) {
+          var textX = x + Math.max(0, isNaN(text.leftInset) ? 91440 : text.leftInset);
+          var maxTextWidth = Math.max(1, width - Math.max(0, isNaN(text.leftInset) ? 91440 : text.leftInset) -
+            Math.max(0, isNaN(text.rightInset) ? 91440 : text.rightInset));
+          var lineHeight = Math.max(text.fontSize * 1.2, 12700 * 8);
+          var textLines = [];
+          for (var i = 0; i < text.lines.length; i++) {
+            var wrapped = this.wrapDrawingTextLine(text.lines[i], maxTextWidth, text.fontSize);
+            for (var j = 0; j < wrapped.length; j++) textLines.push(wrapped[j]);
+          }
+          var textHeight = textLines.length * lineHeight;
+          var textY = y + Math.max(0, isNaN(text.topInset) ? 45720 : text.topInset) + text.fontSize * 0.9;
+          if (text.verticalAnchor === "ctr") {
+            textY = y + Math.max(0, (height - textHeight) / 2) + text.fontSize * 0.9;
+          } else if (text.verticalAnchor === "b") {
+            textY = y + height - Math.max(0, isNaN(text.bottomInset) ? 45720 : text.bottomInset) - textHeight + text.fontSize * 0.9;
+          }
+          // The surrounding SVG group is normalized from EMU to pixels. An
+          // inverse text transform avoids Chrome's large-coordinate glyph
+          // clipping while preserving the parent group's geometry scale.
+          var textScale = 1 / method_1.getPxByEMUs(1);
+          var textPixelX = method_1.getPxByEMUs(textX - originX);
+          var textPixelY = method_1.getPxByEMUs(textY - originY);
+          var fontPixelSize = method_1.getPxByEMUs(text.fontSize);
+          var linePixelHeight = method_1.getPxByEMUs(lineHeight);
+          var textMarkup = '<text transform="scale(' + textScale + ')" x="' + textPixelX + '" y="' + textPixelY +
+            '" fill="' + text.color + '" font-family="' + this.escapeDrawingText(text.fontFamily) +
+            '" font-size="' + fontPixelSize + '"' +
+            (text.bold ? ' font-weight="bold"' : "") + (text.italic ? ' font-style="italic"' : "") + ">";
+          for (var k = 0; k < textLines.length; k++) {
+            textMarkup += '<tspan x="' + textPixelX + '" dy="' + (k === 0 ? 0 : linePixelHeight) + '">' +
+              this.escapeDrawingText(textLines[k]) + "</tspan>";
+          }
+          markup += textMarkup + "</text>";
+        }
+        return markup;
+      };
+      LuckySheet.prototype.getDrawingGroupMarkup = function (group, markerPrefix) {
+        var groupProps = group.getInnerElements("xdr:grpSpPr");
+        var groupPr = groupProps && groupProps.length > 0 ? groupProps[0] : group;
+        var transforms = groupPr.getInnerElements("a:xfrm");
+        var transform = transforms && transforms.length > 0 ? transforms[0] : null;
+        var childOffsets = transform && transform.getInnerElements("a:chOff");
+        var childExtents = transform && transform.getInnerElements("a:chExt");
+        var childOffset = childOffsets && childOffsets.length > 0 ? childOffsets[0] : null;
+        var childExtent = childExtents && childExtents.length > 0 ? childExtents[0] : null;
+        var childX = parseFloat(this.getDrawingAttribute(childOffset, "x", "0"));
+        var childY = parseFloat(this.getDrawingAttribute(childOffset, "y", "0"));
+        var childWidth = Math.max(1, parseFloat(this.getDrawingAttribute(childExtent, "cx", "1")));
+        var childHeight = Math.max(1, parseFloat(this.getDrawingAttribute(childExtent, "cy", "1")));
+        var markup = "";
+        var inner = group.elementString.substring(group.elementString.indexOf(">") + 1, group.elementString.lastIndexOf("</"));
+        var children = [];
+        children = this.getDrawingChildElements(inner, ["xdr:sp", "xdr:cxnSp", "xdr:grpSp"]);
+
+        for (var i = 0; i < children.length; i++) {
+          var child = children[i];
+          var childTag = child.getFirstTag();
+          var childPr = childTag === "xdr:grpSp" ? child.getInnerElements("xdr:grpSpPr") : child.getInnerElements("xdr:spPr");
+          var childTransform = childPr && childPr.length > 0
+            ? this.getDrawingTransform(childPr[0])
+            : { x: childX, y: childY, width: childWidth, height: childHeight, flipH: false, flipV: false };
+          if (childTag === "xdr:grpSp") {
+            var nestedGroup = this.getDrawingGroupMarkup(child, markerPrefix + "_" + i);
+            var scaleX = childTransform.width / nestedGroup.viewBox.width;
+            var scaleY = childTransform.height / nestedGroup.viewBox.height;
+            markup += '<g transform="translate(' + childTransform.x + " " + childTransform.y + ') scale(' +
+              scaleX + " " + scaleY + ') translate(' + (-nestedGroup.viewBox.x) + " " + (-nestedGroup.viewBox.y) + ')">' +
+              nestedGroup.markup + "</g>";
+          } else {
+            markup += this.getDrawingShapeMarkup(child, childTransform.x, childTransform.y,
+              childTransform.width, childTransform.height, markerPrefix + "_" + i, childX, childY);
+          }
+        }
+        return {
+          markup: markup,
+          viewBox: {
+            x: childX,
+            y: childY,
+            width: childWidth,
+            height: childHeight
+          }
+        };
+      };
+      LuckySheet.prototype.getDrawingAnchor = function (anchor) {
+        var froms = this.getDirectDrawingElements(anchor.elementString, "xdr:from");
+        var tos = this.getDirectDrawingElements(anchor.elementString, "xdr:to");
+        var from = froms.length > 0 ? froms[0] : null;
+        var to = tos.length > 0 ? tos[0] : null;
+        if (from == null) return null;
+
+        var fromCol = this.getXdrValue(from.getInnerElements("xdr:col"));
+        var fromRow = this.getXdrValue(from.getInnerElements("xdr:row"));
+        var fromColOff = method_1.getPxByEMUs(this.getXdrValue(from.getInnerElements("xdr:colOff")) || 0);
+        var fromRowOff = method_1.getPxByEMUs(this.getXdrValue(from.getInnerElements("xdr:rowOff")) || 0);
+        var toCol = fromCol;
+        var toRow = fromRow;
+        var toColOff = fromColOff;
+        var toRowOff = fromRowOff;
+        if (to != null) {
+          toCol = this.getXdrValue(to.getInnerElements("xdr:col"));
+          toRow = this.getXdrValue(to.getInnerElements("xdr:row"));
+          toColOff = method_1.getPxByEMUs(this.getXdrValue(to.getInnerElements("xdr:colOff")) || 0);
+          toRowOff = method_1.getPxByEMUs(this.getXdrValue(to.getInnerElements("xdr:rowOff")) || 0);
+        } else {
+          var extents = this.getDirectDrawingElements(anchor.elementString, "xdr:ext");
+          if (extents.length > 0) {
+            toColOff += method_1.getPxByEMUs(parseInt(this.getDrawingAttribute(extents[0], "cx", "1")));
+            toRowOff += method_1.getPxByEMUs(parseInt(this.getDrawingAttribute(extents[0], "cy", "1")));
+          }
+        }
+        return {
+          fromCol: fromCol == null ? 0 : fromCol,
+          fromColOff: fromColOff,
+          fromRow: fromRow == null ? 0 : fromRow,
+          fromRowOff: fromRowOff,
+          toCol: toCol == null ? 0 : toCol,
+          toColOff: toColOff,
+          toRow: toRow == null ? 0 : toRow,
+          toRowOff: toRowOff,
+          editAs: this.getDrawingAttribute(anchor, "editAs", "twoCell")
+        };
+      };
+      LuckySheet.prototype.makeDrawingSvg = function (markup, viewBox) {
+        var definitions = "";
+        var body = markup.replace(/<marker[\s\S]*?<\/marker>/g, function (marker) {
+          definitions += marker;
+          return "";
+        });
+        var x = viewBox && isFinite(viewBox.x) ? viewBox.x : 0;
+        var y = viewBox && isFinite(viewBox.y) ? viewBox.y : 0;
+        var width = viewBox && isFinite(viewBox.width) ? Math.max(1, viewBox.width) : 1000;
+        var height = viewBox && isFinite(viewBox.height) ? Math.max(1, viewBox.height) : 1000;
+        // DrawingML uses EMUs while SVG images are painted by the browser in
+        // pixels. Normalize both the viewport and every drawing command to
+        // pixels. Leaving text commands in million-scale EMUs can make Chrome
+        // clip glyphs when the SVG is embedded through an <img> element.
+        var pixelWidth = Math.max(1, method_1.getPxByEMUs(width));
+        var pixelHeight = Math.max(1, method_1.getPxByEMUs(height));
+        var coordinateScale = method_1.getPxByEMUs(1);
+        var normalizedBody = '<g transform="scale(' + coordinateScale + ') translate(' + (-x) + " " + (-y) + ')">' +
+          body + "</g>";
+        var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + pixelWidth.toFixed(2) + '" height="' + pixelHeight.toFixed(2) +
+          '" viewBox="0 0 ' + pixelWidth + " " + pixelHeight + '" preserveAspectRatio="none" text-rendering="geometricPrecision">' +
+          "<defs>" + definitions + "</defs>" + normalizedBody + "</svg>";
+        return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+      };
+      LuckySheet.prototype.addDrawingShapeImage = function (anchor, markup, viewBox, index) {
+        var position = this.getDrawingAnchor(anchor);
+        if (position == null) return;
+        var imageObject = {
+          src: this.makeDrawingSvg(markup, viewBox),
+          fromCol: position.fromCol,
+          fromColOff: position.fromColOff,
+          fromRow: position.fromRow,
+          fromRowOff: position.fromRowOff,
+          toCol: position.toCol,
+          toColOff: position.toColOff,
+          toRow: position.toRow,
+          toRowOff: position.toRowOff,
+          type: position.editAs === "absolute" ? "3" : (position.editAs === "oneCell" ? "2" : "1"),
+          isFixedPos: false,
+          fixedLeft: 0,
+          fixedTop: 0,
+          border: { color: "#000", radius: 0, style: "solid", width: 0 },
+          crop: { height: 0, offsetLeft: 0, offsetTop: 0, width: 0 },
+          default: { height: 0, left: 0, top: 0, width: 0 },
+          originWidth: 0,
+          originHeight: 0
+        };
+        if (this.images == null) this.images = {};
+        this.images[method_1.generateRandomIndex("shape_" + index)] = imageObject;
+      };
+      LuckySheet.prototype.parseDrawingShapes = function (drawingFile) {
+        var source = this.readXml.getFileByName(drawingFile);
+        if (source == null || source === "") return;
+        var anchors = [];
+        anchors = anchors.concat(this.getDirectDrawingElements(source, "xdr:twoCellAnchor"));
+        anchors = anchors.concat(this.getDirectDrawingElements(source, "xdr:oneCellAnchor"));
+        var shapeCount = 0;
+
+        for (var i = 0; i < anchors.length; i++) {
+          var anchor = anchors[i];
+          var inner = anchor.elementString.substring(anchor.elementString.indexOf(">") + 1, anchor.elementString.lastIndexOf("</"));
+          var shapes = [];
+          shapes = this.getDrawingChildElements(inner, ["xdr:sp", "xdr:cxnSp"]);
+          var groups = this.getDrawingChildElements(inner, "xdr:grpSp");
+          for (var j = 0; j < shapes.length; j++) {
+            var shapePrs = shapes[j].getInnerElements("xdr:spPr");
+            var shapeTransform = shapePrs && shapePrs.length > 0
+              ? this.getDrawingTransform(shapePrs[0])
+              : { width: 1000, height: 1000 };
+            this.addDrawingShapeImage(anchor,
+              this.getDrawingShapeMarkup(shapes[j], 0, 0, shapeTransform.width, shapeTransform.height, "shape_" + i + "_" + j),
+              { x: 0, y: 0, width: shapeTransform.width, height: shapeTransform.height },
+              shapeCount++);
+          }
+          for (var k = 0; k < groups.length; k++) {
+            var drawingGroup = this.getDrawingGroupMarkup(groups[k], "group_" + i + "_" + k);
+            this.addDrawingShapeImage(anchor, drawingGroup.markup, drawingGroup.viewBox, shapeCount++);
+          }
+        }
+        if (shapeCount > 0) {
+          console.log("[LuckyExcel] DrawingML shapes rendered as SVG", {
+            shapeCount: shapeCount,
+            anchorCount: anchors.length
+          });
+        }
+      };
       LuckySheet.prototype.getBase64ByRid = function (rid, drawingRelsFile) {
         var Relationships = this.readXml.getElementsByTagName("Relationships/Relationship", drawingRelsFile);
     
@@ -19550,6 +20107,80 @@
         }
     
         return null;
+      };
+      /**
+      * Find the actual width of the worksheet. The dimension and cell
+      * coordinates are data boundaries; a broad <col> style range is not.
+      */
+      LuckySheet.prototype.getEffectiveColumnLimit = function () {
+        var dimensionColumn = 0;
+        var cellColumn = 0;
+<<<<<<< HEAD
+        var contentColumn = 0;
+=======
+>>>>>>> 775db2ad078fa3b62f65c6786f5f67585b9ce278
+        var dimensions = this.readXml.getElementsByTagName("dimension", this.sheetFile);
+
+        if (dimensions != null && dimensions.length > 0) {
+          var dimensionRef = method_1.getXmlAttibute(dimensions[0].attributeList, "ref", null);
+          if (dimensionRef != null) {
+            var dimensionParts = dimensionRef.split(":");
+            var endRef = dimensionParts[dimensionParts.length - 1];
+            var endColumn = endRef.replace(/[^A-Za-z]/g, "");
+            if (endColumn.length > 0) {
+              var parsedDimension = method_1.getcellrange(endColumn + "1");
+              if (parsedDimension != null && !isNaN(parsedDimension.column[0])) {
+                dimensionColumn = parsedDimension.column[0] + 1;
+              }
+            }
+          }
+<<<<<<< HEAD
+
+=======
+>>>>>>> 775db2ad078fa3b62f65c6786f5f67585b9ce278
+        }
+
+        // Cell coordinates take precedence when the dimension metadata is
+        // stale or incomplete.
+        var rows = this.readXml.getElementsByTagName("sheetData/row", this.sheetFile);
+        for (var i = 0; i < rows.length; i++) {
+          var cells = rows[i].getInnerElements("c");
+          if (cells == null) continue;
+          for (var j = 0; j < cells.length; j++) {
+            var cellRef = cells[j].attributeList.r;
+            if (cellRef == null) continue;
+            var parsedCell = method_1.getcellrange(cellRef);
+            if (parsedCell != null && !isNaN(parsedCell.column[0])) {
+              cellColumn = Math.max(cellColumn, parsedCell.column[0] + 1);
+<<<<<<< HEAD
+              // Some WPS files materialize a styled but empty cell in every
+              // column through XFD. Count only cells containing a value,
+              // formula or inline string when recovering from that pattern.
+              var cellXml = cells[j].elementString || "";
+              if (/<(?:v|f|is|t)(?:\s|>)/.test(cellXml)) {
+                contentColumn = Math.max(contentColumn, parsedCell.column[0] + 1);
+              }
+=======
+>>>>>>> 775db2ad078fa3b62f65c6786f5f67585b9ce278
+            }
+          }
+        }
+
+        // A very wide dimension is commonly caused by whole-column formatting.
+        // Real cell coordinates are more reliable in that case. For ordinary
+        // sheets keep the dimension so intentionally formatted blank columns
+        // remain visible.
+<<<<<<< HEAD
+        if (dimensionColumn > 1024) {
+          if (contentColumn > 0 && contentColumn < dimensionColumn) return contentColumn;
+          if (cellColumn > 0 && cellColumn < dimensionColumn) return cellColumn;
+=======
+        if (dimensionColumn > 1024 && cellColumn > 0 && cellColumn < dimensionColumn) {
+          return cellColumn;
+>>>>>>> 775db2ad078fa3b62f65c6786f5f67585b9ce278
+        }
+
+        return Math.max(dimensionColumn, cellColumn, 1);
       };
       /**
       * @desc This will convert cols/col to luckysheet config of column'width
@@ -19575,6 +20206,12 @@
           var minNum = parseInt(min) - 1,
               maxNum = parseInt(max) - 1,
               widthNum = parseFloat(width);
+
+          minNum = Math.max(minNum, 0);
+          maxNum = Math.min(maxNum, this.maxUsedColumn - 1);
+          if (minNum > maxNum) {
+            continue;
+          }
     
           for (var m = minNum; m <= maxNum; m++) {
             if (width != null) {
@@ -19668,6 +20305,10 @@
             for (var key in cells) {
               var cell = cells[key];
               var cellValue = new LuckyCell_1.LuckySheetCelldata(cell, this.styles, this.sharedStrings, this.mergeCells, this.sheetFile, this.readXml);
+
+              if (cellValue.c >= this.maxUsedColumn) {
+                continue;
+              }
     
               if (cellValue._borderObject != null) {
                 if (this.config.borderInfo == null) {
@@ -19770,7 +20411,34 @@
             }
           }
         }
-    
+
+        if (this.maxUsedColumn > 1024 && this.celldata.length > 0) {
+          var meaningfulColumn = 0;
+          for (var cellIndex = 0; cellIndex < this.celldata.length; cellIndex++) {
+            var parsedValue = this.celldata[cellIndex].v;
+            var hasMeaningfulValue = parsedValue != null && (
+              parsedValue.v !== undefined ||
+              parsedValue.m !== undefined ||
+              parsedValue.f !== undefined ||
+              parsedValue.ct && Array.isArray(parsedValue.ct.s) && parsedValue.ct.s.length > 0
+            );
+            if (hasMeaningfulValue) {
+              meaningfulColumn = Math.max(meaningfulColumn, this.celldata[cellIndex].c + 1);
+            }
+          }
+
+          if (meaningfulColumn > 0 && meaningfulColumn < this.maxUsedColumn) {
+            this.maxUsedColumn = meaningfulColumn;
+            this.celldata = this.celldata.filter(function (cell) {
+              return cell.c < meaningfulColumn;
+            });
+            console.warn("[LuckyExcel] Removed style-only cells outside used range", {
+              sheet: this.name,
+              columnCount: meaningfulColumn
+            });
+          }
+        }
+
         return cellOtherInfo;
       };
     
