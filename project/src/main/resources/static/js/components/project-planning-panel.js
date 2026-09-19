@@ -757,6 +757,7 @@ Vue.component("project-planning-panel", {
         loadActiveFileToFullscreen() {
             const file = this.planningDocuments.find(f => f.id.toString() === this.activeFileId);
             if (!file) return;
+            this.isLoadingSheet = true;
 
             // 【修复点】定义 previewingFileName
             this.previewingFileName = this.getCleanFileName(file);
@@ -874,14 +875,13 @@ Vue.component("project-planning-panel", {
         // 【修改后】监听 Iframe 发来的消息
         messageEventListener(event) {
             if (!event || !event.data) return;
+            const iframe = this.$refs.fullscreenIframe;
+            if (!iframe || event.source !== iframe.contentWindow || event.origin !== window.location.origin) return;
             const data = event.data;
 
             if (data.type === 'LUCKYSHEET_RENDER_FINISHED' || data.type === 'LUCKYSHEET_SUCCESS') {
 
                 console.log('[Message] 收到 Iframe 加载完成信号');
-
-                // 1. 核心注入点：传入 iframe 的 window 对象 (即 event.source)
-                this.injectZoomHandler(event.source); // ← [插入这行代码]
 
                 if (this.isPreviewAbandoned) {
                     console.warn('[Preview] 加载过慢，超时逻辑已触发，忽略本次渲染结果。');
@@ -895,6 +895,17 @@ Vue.component("project-planning-panel", {
                 }
 
                 this.isLoadingSheet = false;
+                if (data.status === 'error') {
+                    this.$notify.error({
+                        title: '表格加载失败',
+                        message: data.message || '当前工作表无法渲染，请下载源文件查看。',
+                        duration: 6000
+                    });
+                    return;
+                }
+
+                // 仅在渲染成功后注入缩放处理，避免操作半初始化的 Luckysheet。
+                this.injectZoomHandler(event.source);
             }
         },
 
