@@ -20116,9 +20116,13 @@
         var dimensionColumn = 0;
         var cellColumn = 0;
 <<<<<<< HEAD
+<<<<<<< HEAD
         var contentColumn = 0;
 =======
 >>>>>>> 775db2ad078fa3b62f65c6786f5f67585b9ce278
+=======
+        var contentColumn = 0;
+>>>>>>> 53bba2a4c620626216c5ba5615070c6ee281b41c
         var dimensions = this.readXml.getElementsByTagName("dimension", this.sheetFile);
 
         if (dimensions != null && dimensions.length > 0) {
@@ -20135,9 +20139,13 @@
             }
           }
 <<<<<<< HEAD
+<<<<<<< HEAD
 
 =======
 >>>>>>> 775db2ad078fa3b62f65c6786f5f67585b9ce278
+=======
+
+>>>>>>> 53bba2a4c620626216c5ba5615070c6ee281b41c
         }
 
         // Cell coordinates take precedence when the dimension metadata is
@@ -20153,6 +20161,9 @@
             if (parsedCell != null && !isNaN(parsedCell.column[0])) {
               cellColumn = Math.max(cellColumn, parsedCell.column[0] + 1);
 <<<<<<< HEAD
+<<<<<<< HEAD
+=======
+>>>>>>> 53bba2a4c620626216c5ba5615070c6ee281b41c
               // Some WPS files materialize a styled but empty cell in every
               // column through XFD. Count only cells containing a value,
               // formula or inline string when recovering from that pattern.
@@ -20160,8 +20171,11 @@
               if (/<(?:v|f|is|t)(?:\s|>)/.test(cellXml)) {
                 contentColumn = Math.max(contentColumn, parsedCell.column[0] + 1);
               }
+<<<<<<< HEAD
 =======
 >>>>>>> 775db2ad078fa3b62f65c6786f5f67585b9ce278
+=======
+>>>>>>> 53bba2a4c620626216c5ba5615070c6ee281b41c
             }
           }
         }
@@ -20171,6 +20185,7 @@
         // sheets keep the dimension so intentionally formatted blank columns
         // remain visible.
 <<<<<<< HEAD
+<<<<<<< HEAD
         if (dimensionColumn > 1024) {
           if (contentColumn > 0 && contentColumn < dimensionColumn) return contentColumn;
           if (cellColumn > 0 && cellColumn < dimensionColumn) return cellColumn;
@@ -20178,6 +20193,11 @@
         if (dimensionColumn > 1024 && cellColumn > 0 && cellColumn < dimensionColumn) {
           return cellColumn;
 >>>>>>> 775db2ad078fa3b62f65c6786f5f67585b9ce278
+=======
+        if (dimensionColumn > 1024) {
+          if (contentColumn > 0 && contentColumn < dimensionColumn) return contentColumn;
+          if (cellColumn > 0 && cellColumn < dimensionColumn) return cellColumn;
+>>>>>>> 53bba2a4c620626216c5ba5615070c6ee281b41c
         }
 
         return Math.max(dimensionColumn, cellColumn, 1);
